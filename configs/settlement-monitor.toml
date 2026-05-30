@@ -1,0 +1,13 @@
+kafka_brokers = ["localhost:9092"]
+postgres_conn  = "postgres://user:pass@localhost:5432/golver?sslmode=disable"
+origin_rpc_url = "wss://mainnet.infura.io/ws/v3/YOUR_KEY"
+origin_chain_id = 1
+origin_settlers = [
+  "0xYourOriginSettlerAddress",
+]
+
+# Optional — defaults shown
+consumer_topic        = "orders.filled"
+consumer_group        = "settlement-monitor"
+producer_topic        = "orders.settled"
+settlement_timeout_sec = 3600

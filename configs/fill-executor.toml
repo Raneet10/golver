@@ -1,0 +1,13 @@
+kafka_brokers = ["localhost:9092"]
+postgres_conn  = "postgres://user:pass@localhost:5432/golver?sslmode=disable"
+dest_rpc_url   = "wss://optimism.infura.io/ws/v3/YOUR_KEY"
+dest_chain_id  = 10
+dest_settlers  = [
+  "0xYourDestinationSettlerAddress",
+]
+
+# Optional — defaults shown
+consumer_topic = "orders.auction.won"
+consumer_group = "fill-executor"
+producer_topic = "orders.filled"
+dlq_topic      = "orders.dlq.fill"

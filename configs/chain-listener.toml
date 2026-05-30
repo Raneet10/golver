@@ -1,0 +1,11 @@
+rpc_url = "wss://mainnet.infura.io/ws/v3/YOUR_KEY"
+chain_id = 1
+origin_settlers = [
+  "0xYourOriginSettlerAddress",
+]
+kafka_brokers = ["localhost:9092"]
+
+# Optional — defaults shown
+kafka_topic         = "orders.detected"
+redis_addr          = "localhost:6379"
+dedupe_expiry_hours = 24

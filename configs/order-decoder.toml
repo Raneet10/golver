@@ -1,0 +1,8 @@
+kafka_brokers = ["localhost:9092"]
+postgres_conn = "postgres://user:pass@localhost:5432/golver?sslmode=disable"
+
+# Optional — defaults shown
+consumer_topic = "orders.detected"
+consumer_group = "order-decoder"
+producer_topic = "orders.decoded"
+dlq_topic      = "orders.dlq.decode"

@@ -1,0 +1,10 @@
+kafka_brokers = ["localhost:9092"]
+postgres_conn = "postgres://user:pass@localhost:5432/golver?sslmode=disable"
+
+# Optional — defaults shown
+consumer_topic     = "orders.decoded"
+consumer_group     = "auction-service"
+producer_topic     = "orders.auction.won"
+ws_addr            = ":8080"
+auction_window_sec = 10
+fill_buffer_sec    = 60
