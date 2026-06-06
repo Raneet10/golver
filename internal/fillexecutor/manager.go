@@ -16,10 +16,9 @@ import (
 )
 
 type fillJob struct {
-	orderID      string
-	solver       string
-	destChainID  uint64
-	fillDeadline time.Time
+	orderID     string
+	solver      string
+	destChainID uint64
 	// fillCh receives the on-chain tx hash when the Monitor sees the Filled event.
 	fillCh chan string
 }
@@ -27,12 +26,13 @@ type fillJob struct {
 // FillManager tracks in-flight fills and routes Filled events from the Monitor
 // to the correct waiting goroutine. Safe for concurrent use.
 type FillManager struct {
-	active map[string]*fillJob
-	mu     sync.RWMutex
-	repo   repository.OrderRepository
-	pub    *gkafka.Publisher
-	cfg    Config
-	logger *zap.Logger
+	active     map[string]*fillJob
+	txAttempts map[string]int // re-auction retry counter per order, guarded by mu
+	mu         sync.RWMutex
+	repo       repository.OrderRepository
+	pub        *gkafka.Publisher
+	cfg        Config
+	logger     *zap.Logger
 }
 
 // NewFillManager creates a FillManager wired to the given repo, publisher, and config.
@@ -43,11 +43,12 @@ func NewFillManager(
 	logger *zap.Logger,
 ) *FillManager {
 	return &FillManager{
-		active: make(map[string]*fillJob),
-		repo:   repo,
-		pub:    pub,
-		cfg:    cfg,
-		logger: logger,
+		active:     make(map[string]*fillJob),
+		txAttempts: make(map[string]int),
+		repo:       repo,
+		pub:        pub,
+		cfg:        cfg,
+		logger:     logger,
 	}
 }
 
@@ -68,11 +69,10 @@ func (m *FillManager) Recover(ctx context.Context) error {
 			solver = *o.WinningSolverID
 		}
 		job := &fillJob{
-			orderID:      o.OrderID,
-			solver:       solver,
-			destChainID:  uint64(o.DestChainID),
-			fillDeadline: o.FillDeadline,
-			fillCh:       make(chan string, 1),
+			orderID:     o.OrderID,
+			solver:      solver,
+			destChainID: uint64(o.DestChainID),
+			fillCh:      make(chan string, 1),
 		}
 		m.mu.Lock()
 		m.active[o.OrderID] = job
@@ -108,11 +108,10 @@ func (m *FillManager) Start(ctx context.Context, won types.AuctionWon) error {
 	}
 
 	job := &fillJob{
-		orderID:      won.OrderID,
-		solver:       won.WinningSolver,
-		destChainID:  uint64(order.DestChainID),
-		fillDeadline: order.FillDeadline,
-		fillCh:       make(chan string, 1),
+		orderID:     won.OrderID,
+		solver:      won.WinningSolver,
+		destChainID: uint64(order.DestChainID),
+		fillCh:      make(chan string, 1),
 	}
 
 	m.mu.Lock()
@@ -142,24 +141,91 @@ func (m *FillManager) Notify(orderID, txHash string) {
 func (m *FillManager) run(ctx context.Context, job *fillJob) {
 	defer func() {
 		m.mu.Lock()
-		delete(m.active, job.orderID)
+		if m.active[job.orderID] == job {
+			delete(m.active, job.orderID)
+		}
 		m.mu.Unlock()
 	}()
 
-	deadline := job.fillDeadline.Add(-fillBuffer)
-	timer := time.NewTimer(time.Until(deadline))
+	timer := time.NewTimer(m.cfg.FillEventTimeout)
 	defer timer.Stop()
 
 	select {
 	case txHash := <-job.fillCh:
 		m.onFilled(ctx, job, txHash)
 	case <-timer.C:
-		m.onTimeout(ctx, job)
+		m.onEventTimeout(ctx, job)
 	case <-ctx.Done():
 	}
 }
 
+// onEventTimeout is called when no Filled event arrives within FillEventTimeout.
+// Re-auctions the order up to MaxFillAttempts times before declaring failure.
+// On-chain deadline enforcement is left to the Auction Service: if fillDeadline
+// has passed, auctionWindow() returns ok=false and the order is set to AUCTION_EXPIRED there.
+func (m *FillManager) onEventTimeout(ctx context.Context, job *fillJob) {
+	m.mu.Lock()
+	prev := m.txAttempts[job.orderID]
+	if prev < m.cfg.MaxFillAttempts {
+		m.txAttempts[job.orderID] = prev + 1
+		m.mu.Unlock()
+		m.logger.Warn("no fill event observed within timeout, re-auctioning",
+			zap.String("order_id", job.orderID),
+			zap.Int("attempt", prev+1),
+			zap.Int("max_attempts", m.cfg.MaxFillAttempts),
+		)
+		m.reauction(ctx, job)
+		return
+	}
+	delete(m.txAttempts, job.orderID)
+	m.mu.Unlock()
+
+	m.logger.Warn("fill attempts exhausted, marking order failed",
+		zap.String("order_id", job.orderID),
+		zap.Int("attempts", prev),
+	)
+	m.onTimeout(ctx, job)
+}
+
+// reauction resets the order to DECODED and republishes it to the auction topic
+// so the Auction Service can run a fresh bid round with a different solver.
+func (m *FillManager) reauction(ctx context.Context, job *fillJob) {
+	if err := m.repo.UpdateStatus(ctx, job.orderID, repository.StatusFilling, repository.StatusDecoded); err != nil {
+		if !errors.Is(err, repository.ErrCASFailed) {
+			m.logger.Error("failed to reset order status for re-auction",
+				zap.Error(err),
+				zap.String("order_id", job.orderID),
+			)
+		}
+		return
+	}
+
+	order, err := m.repo.GetByID(ctx, job.orderID)
+	if err != nil {
+		m.logger.Error("failed to fetch order payload for re-auction",
+			zap.Error(err),
+			zap.String("order_id", job.orderID),
+		)
+		return
+	}
+
+	if err := m.pub.Publish(ctx, m.cfg.ReauctionTopic, []byte(job.orderID), order.RawOrder); err != nil {
+		m.logger.Error("failed to republish order for re-auction",
+			zap.Error(err),
+			zap.String("order_id", job.orderID),
+		)
+		return
+	}
+
+	m.logger.Info("order re-queued for auction", zap.String("order_id", job.orderID))
+}
+
 func (m *FillManager) onFilled(ctx context.Context, job *fillJob, txHash string) {
+	// Clean up any re-auction retry state from previous cycles.
+	m.mu.Lock()
+	delete(m.txAttempts, job.orderID)
+	m.mu.Unlock()
+
 	if err := m.repo.UpdateFilled(ctx, job.orderID, txHash); err != nil {
 		if errors.Is(err, repository.ErrCASFailed) {
 			m.logger.Warn("fill already recorded by another instance",
@@ -199,6 +265,12 @@ func (m *FillManager) onFilled(ctx context.Context, job *fillJob, txHash string)
 }
 
 func (m *FillManager) onTimeout(ctx context.Context, job *fillJob) {
+	// txAttempts may still have an entry if a prior re-auction cycle exhausted the limit;
+	// delete it here so the map does not leak.
+	m.mu.Lock()
+	delete(m.txAttempts, job.orderID)
+	m.mu.Unlock()
+
 	m.logger.Warn("fill deadline passed, marking order failed",
 		zap.String("order_id", job.orderID),
 	)
